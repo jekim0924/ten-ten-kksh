@@ -1265,7 +1265,7 @@ function writeAllDays(sheet, days) {
   const rows = [HEADERS];
   days.forEach(d => {
     rows.push([
-      d.id || '', d.label || '', d.date ? "'" + d.date : '',
+      d.id ? "'" + d.id : '', d.label || '', d.date ? "'" + d.date : '',
       d.ignacioText || '', !!d.ignacioDone,
       d.albinaText || '', !!d.albinaDone,
       d.talkNotes || '', !!d.talkDone,
@@ -1368,10 +1368,23 @@ function doPost(e) {
     }
 
     function normalizeDay(raw) {
-      const ymd = toYmd(raw.date) || toYmd(raw.id);
-      const id = ymd || String(raw.id || 'day-' + Date.now());
+      const rawIdStr = raw && raw.id != null ? String(raw.id) : '';
+      const cleanedId = rawIdStr.replace(/^d_/, '');
+      const ymd = toYmd(raw.date) || toYmd(cleanedId);
+      const id = ymd || rawIdStr || ('day-' + Date.now());
+      // 구글 시트가 'YYYY-MM-DD'를 Date 객체로 자동 변환하는 것을 방지하기 위해
+      // 신규 행은 'd_YYYY-MM-DD'를 사용하고, 기존 시트 행은 원본 ID(sheetId)를 그대로 유지합니다.
+      let sheetId = raw && raw.sheetId ? String(raw.sheetId) : '';
+      if (!sheetId) {
+        if (rawIdStr && rawIdStr !== ymd) {
+          sheetId = rawIdStr;
+        } else {
+          sheetId = ymd ? ('d_' + ymd) : id;
+        }
+      }
       return {
         id,
+        sheetId,
         date: ymd,
         label: ymd ? formatShortKoreanDate(ymd) : String(raw.label || id),
         ignacioText: String(raw.ignacioText || ''),
@@ -1451,6 +1464,7 @@ function doPost(e) {
     const inFlightPatches = new Map();
     let pendingNewDays = [];
     let isFlushing = false;
+    let syncVersion = 0; // 구버전 폴링 응답이 최신 저장을 덮어쓰지 않도록 버전 관리
     let saveTimer = null;
     let pollTimer = null;
     let toastTimer = null;
@@ -1530,11 +1544,13 @@ function doPost(e) {
     function queueFieldUpdate(day, field, value, immediate = false) {
       const target = ensureDayCommitted(day);
       target[field] = value;
+      syncVersion++;
       saveLocalState();
 
       if (!gasUrl) return;
       dirtyPatches.set(`${target.id}::${field}`, {
-        dayId: target.id,
+        dayId: target.sheetId || ('d_' + target.id),
+        localId: target.id,
         field,
         value
       });
@@ -1555,6 +1571,7 @@ function doPost(e) {
         const result = { ...sDay };
         if (localDay) {
           Object.keys(localDay).forEach(field => {
+            if (field === 'sheetId') return;
             const key = `${sDay.id}::${field}`;
             if (dirtyPatches.has(key) || inFlightPatches.has(key)) {
               result[field] = localDay[field];
@@ -1587,14 +1604,28 @@ function doPost(e) {
       pendingNewDays = [];
       patchesToSend.forEach(([k, v]) => inFlightPatches.set(k, v));
 
+      // 서버 전송용 페이로드: 기존 시트 행은 원본 sheetId로, 신규 행은 'd_YYYY-MM-DD'로 매칭
+      const payloadPatches = patchesToSend.map(([, v]) => {
+        const latestDay = state.days.find(d => d.id === v.localId);
+        return {
+          dayId: (latestDay && latestDay.sheetId) || v.dayId,
+          field: v.field,
+          value: v.value
+        };
+      });
+      const payloadNewDays = newDaysToSend.map(nd => ({
+        ...nd,
+        id: nd.sheetId || ('d_' + (nd.date || nd.id))
+      }));
+
       try {
         const res = await fetch(gasUrl, {
           method: 'POST',
           headers: { 'Content-Type': 'text/plain;charset=utf-8' },
           body: JSON.stringify({
             action: 'patch',
-            patches: patchesToSend.map(([, v]) => v),
-            newDays: newDaysToSend
+            patches: payloadPatches,
+            newDays: payloadNewDays
           })
         });
         const data = await res.json();
@@ -1619,7 +1650,7 @@ function doPost(e) {
         isFlushing = false;
         if (dirtyPatches.size > 0 || pendingNewDays.length > 0) {
           clearTimeout(saveTimer);
-          saveTimer = setTimeout(flushToSheet, 1500);
+          saveTimer = setTimeout(flushToSheet, 250);
         }
       }
     }
@@ -1627,14 +1658,19 @@ function doPost(e) {
     async function replaceAllInSheet() {
       if (!gasUrl) return;
       setSyncBadge('구글 시트 반영 중...', 'syncing');
+      const payloadDays = state.days.map(d => ({
+        ...d,
+        id: 'd_' + (d.date || d.id)
+      }));
       try {
         const res = await fetch(gasUrl, {
           method: 'POST',
           headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-          body: JSON.stringify({ action: 'replaceAll', days: state.days })
+          body: JSON.stringify({ action: 'replaceAll', days: payloadDays })
         });
         const data = await res.json();
         if (data && data.ok) {
+          mergeServerDays(data.days);
           setSyncBadge(`구글 시트 실시간 동기화됨 ✓ (${formatNowTime()})`, 'ok');
         }
       } catch {
@@ -1644,9 +1680,18 @@ function doPost(e) {
 
     async function fetchFromSheet(isInitial = false) {
       if (!gasUrl) return;
+      // 저장 중이거나 대기 중인 변경사항이 있으면 폴링을 건너뛰어 덮어쓰기 방지
+      if (!isInitial && (isFlushing || dirtyPatches.size > 0 || inFlightPatches.size > 0 || pendingNewDays.length > 0)) {
+        return;
+      }
+      const reqVersion = syncVersion;
       try {
         const res = await fetch(gasUrl + (gasUrl.includes('?') ? '&' : '?') + 't=' + Date.now());
         const data = await res.json();
+        // 요청 도중 새 편집/저장이 일어났으면 오래된 응답은 무시
+        if (!isInitial && (reqVersion !== syncVersion || isFlushing || dirtyPatches.size > 0 || inFlightPatches.size > 0)) {
+          return;
+        }
         if (data && data.ok && Array.isArray(data.days)) {
           if (data.days.length === 0 && isInitial && state.days.length > 0) {
             await replaceAllInSheet();
@@ -1801,7 +1846,7 @@ function doPost(e) {
         currentTab = existing.id;
       } else {
         draftDay = normalizeDay({
-          id: ymd,
+          id: 'd_' + ymd,
           date: ymd,
           label: formatShortKoreanDate(ymd)
         });
@@ -2012,13 +2057,16 @@ function doPost(e) {
         btnEl.disabled = false;
         btnEl.onclick = () => {
           if (!isMine) return;
-          if (!(day[textProp] || '').trim()) {
+          const currentDay = getActiveDay()?.day || day;
+          const currentText = (textareaEl.value || currentDay[textProp] || '').trim();
+          if (!currentText) {
             showToast('글을 한 글자 이상 작성한 뒤 완료해 주세요.');
             textareaEl.focus();
             return;
           }
-          // 완료 후 수정 잠금, 홈 화면으로 돌아가지 않고 현재 화면 유지
-          queueFieldUpdate(day, doneProp, true, true);
+          // 최신 글 내용과 완료 상태를 함께 즉시 저장하여 누락 방지
+          queueFieldUpdate(currentDay, textProp, textareaEl.value, false);
+          queueFieldUpdate(currentDay, doneProp, true, true);
           showToast(`${myName} 작성 완료! 이제 수정할 수 없습니다.`);
           renderDay();
         };
@@ -2031,7 +2079,8 @@ function doPost(e) {
       textareaEl.readOnly = isDone || !isMine;
       textareaEl.oninput = () => {
         if (isDone || !isMine) return;
-        queueFieldUpdate(day, textProp, textareaEl.value);
+        const currentDay = getActiveDay()?.day || day;
+        queueFieldUpdate(currentDay, textProp, textareaEl.value);
       };
 
       // 본인 글은 완료 후에도 항상 열람 가능 / 상대방 글은 두 명 모두 완료 시 공개
@@ -2138,6 +2187,7 @@ function doPost(e) {
       const targetId = active.day.id;
       const targetLabel = active.day.label;
 
+      syncVersion++;
       state.days = state.days.filter(d => d.id !== targetId);
       pendingNewDays = pendingNewDays.filter(d => d.id !== targetId);
       Array.from(dirtyPatches.keys()).forEach(k => {
