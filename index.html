@@ -632,15 +632,16 @@
       background-color: #fffefb;
       background-image: linear-gradient(transparent 31px, #eee5d5 32px);
       background-size: 100% 32px;
-      background-attachment: local;
     }
-    textarea[readonly] {
+    textarea[readonly],
+    input[type="text"][readonly] {
       background-color: #f9f5ec;
       color: var(--ink-secondary);
       border-color: var(--border-paper);
       cursor: default;
     }
-    textarea[readonly]:focus {
+    textarea[readonly]:focus,
+    input[type="text"][readonly]:focus {
       border-color: var(--border-paper);
       box-shadow: var(--shadow-inset);
     }
@@ -685,6 +686,32 @@
     }
     .complete-btn.is-done:disabled:hover {
       background: linear-gradient(180deg, #f3f9f5 0%, var(--sage-soft) 100%);
+    }
+
+    /* 글쓰기 카드 헤더 버튼 그룹 & 수정 버튼 */
+    .card-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .edit-btn {
+      border: 1.5px solid var(--border-strong);
+      background: linear-gradient(180deg, #fffefb 0%, #f4ede0 100%);
+      color: var(--ink-primary);
+      padding: 7px 14px;
+      border-radius: 10px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      box-shadow: var(--shadow-tile);
+      transition: all 0.15s ease;
+    }
+    .edit-btn:hover {
+      border-color: var(--terracotta);
+      background: var(--terracotta-soft);
+      color: var(--terracotta-dark);
+      transform: translateY(-1px);
     }
 
     /* 비공개 봉인 편지지 박스 */
@@ -1099,7 +1126,10 @@
       <div class="card">
         <div class="card-header">
           <div class="card-title">이냐시오의 10분 글쓰기 <span class="status-pill" id="ignacioStatus">대기</span></div>
-          <button type="button" class="complete-btn" id="ignacioDoneBtn">작성 완료</button>
+          <div class="card-actions">
+            <button type="button" class="edit-btn hidden" id="ignacioEditBtn">수정</button>
+            <button type="button" class="complete-btn" id="ignacioDoneBtn">작성 완료</button>
+          </div>
         </div>
         <div id="ignacioBlind" class="blind-box hidden"></div>
         <textarea id="ignacioText" placeholder="이냐시오, 오늘 알비나에게 하고 싶은 이야기를 편하게 적어주세요..."></textarea>
@@ -1109,7 +1139,10 @@
       <div class="card">
         <div class="card-header">
           <div class="card-title">알비나의 10분 글쓰기 <span class="status-pill" id="albinaStatus">대기</span></div>
-          <button type="button" class="complete-btn" id="albinaDoneBtn">작성 완료</button>
+          <div class="card-actions">
+            <button type="button" class="edit-btn hidden" id="albinaEditBtn">수정</button>
+            <button type="button" class="complete-btn" id="albinaDoneBtn">작성 완료</button>
+          </div>
         </div>
         <div id="albinaBlind" class="blind-box hidden"></div>
         <textarea id="albinaText" placeholder="알비나, 오늘 이냐시오에게 하고 싶은 이야기를 편하게 적어주세요..."></textarea>
@@ -1119,7 +1152,10 @@
       <div class="card">
         <div class="card-header">
           <div class="card-title">10분 대화 완료 & 소감 <span class="status-pill" id="talkStatus">대기</span></div>
-          <button type="button" class="complete-btn" id="talkDoneBtn">대화 완료</button>
+          <div class="card-actions">
+            <button type="button" class="edit-btn hidden" id="talkEditBtn">수정</button>
+            <button type="button" class="complete-btn" id="talkDoneBtn">대화 완료</button>
+          </div>
         </div>
         <textarea id="talkNotes" placeholder="오늘 나눈 10분 대화 중 기억에 남는 말이나 다짐을 적어보세요..."></textarea>
         <div class="summary-input-wrap">
@@ -1453,6 +1489,7 @@ function doPost(e) {
     let summarySearchQuery = '';
     let draftDay = null;
     let myProfile = localStorage.getItem(PROFILE_KEY) || '';
+    let editingWriters = { ignacio: false, albina: false, talk: false };
     let gasUrl = localStorage.getItem(SHEET_URL_KEY) || DEFAULT_GAS_URL;
 
     const todayDate = new Date();
@@ -1518,6 +1555,7 @@ function doPost(e) {
 
     function selectProfile(who) {
       myProfile = who;
+      editingWriters = { ignacio: false, albina: false, talk: false };
       localStorage.setItem(PROFILE_KEY, who);
       updateProfileUI();
       document.getElementById('profileModal').classList.add('hidden');
@@ -1784,6 +1822,7 @@ function doPost(e) {
     // =========================================================
     function switchTab(tabId) {
       currentTab = tabId;
+      editingWriters = { ignacio: false, albina: false, talk: false };
       if (tabId === 'dashboard') {
         draftDay = null;
       }
@@ -1840,13 +1879,15 @@ function doPost(e) {
     }
 
     function openDateFromCalendar(ymd) {
+      editingWriters = { ignacio: false, albina: false, talk: false };
       const existing = state.days.find(d => d.date === ymd || d.id === ymd);
       if (existing) {
-        draftDay = null;
         currentTab = existing.id;
+        draftDay = null;
       } else {
         draftDay = normalizeDay({
-          id: 'd_' + ymd,
+          id: ymd,
+          sheetId: 'd_' + ymd,
           date: ymd,
           label: formatShortKoreanDate(ymd)
         });
@@ -2028,6 +2069,7 @@ function doPost(e) {
       const textProp = isIg ? 'ignacioText' : 'albinaText';
 
       const statusEl = document.getElementById(isIg ? 'ignacioStatus' : 'albinaStatus');
+      const editBtnEl = document.getElementById(isIg ? 'ignacioEditBtn' : 'albinaEditBtn');
       const btnEl = document.getElementById(isIg ? 'ignacioDoneBtn' : 'albinaDoneBtn');
       const blindEl = document.getElementById(isIg ? 'ignacioBlind' : 'albinaBlind');
       const textareaEl = document.getElementById(isIg ? 'ignacioText' : 'albinaText');
@@ -2035,9 +2077,10 @@ function doPost(e) {
       const bothDone = !!(day.ignacioDone && day.albinaDone);
       const isDone = !!day[doneProp];
       const isMine = myProfile === who;
+      const isEditing = isMine && isDone && !!editingWriters[who];
 
-      statusEl.textContent = isDone ? '완료' : '대기';
-      statusEl.className = 'status-pill' + (isDone ? ' done' : '');
+      statusEl.textContent = isEditing ? '수정 중' : (isDone ? '완료' : '대기');
+      statusEl.className = 'status-pill' + (isDone && !isEditing ? ' done' : '');
 
       // 상대방 칸의 작성 완료 버튼은 숨겨 실수로 누르지 않도록 보호
       if (!isMine && !isDone) {
@@ -2046,7 +2089,38 @@ function doPost(e) {
         btnEl.classList.remove('hidden');
       }
 
-      if (isDone) {
+      // 본인 글이 작성 완료 상태이고 수정 모드가 아닐 때만 '수정' 버튼 표시
+      if (isMine && isDone && !isEditing) {
+        editBtnEl.classList.remove('hidden');
+        editBtnEl.onclick = () => {
+          editingWriters[who] = true;
+          renderDay();
+          textareaEl.focus();
+          showToast(`${myName} 글 수정 모드입니다. 수정 후 '수정 완료'를 눌러주세요.`);
+        };
+      } else {
+        editBtnEl.classList.add('hidden');
+        editBtnEl.onclick = null;
+      }
+
+      if (isEditing) {
+        btnEl.textContent = '수정 완료';
+        btnEl.className = 'complete-btn';
+        btnEl.disabled = false;
+        btnEl.onclick = () => {
+          const currentDay = getActiveDay()?.day || day;
+          const currentText = (textareaEl.value || '').trim();
+          if (!currentText) {
+            showToast('글을 한 글자 이상 작성한 뒤 완료해 주세요.');
+            textareaEl.focus();
+            return;
+          }
+          queueFieldUpdate(currentDay, textProp, textareaEl.value, true);
+          editingWriters[who] = false;
+          showToast(`${myName} 글이 수정 완료되었습니다.`);
+          renderDay();
+        };
+      } else if (isDone) {
         btnEl.textContent = '작성 완료됨 🔒';
         btnEl.className = 'complete-btn is-done';
         btnEl.disabled = true;
@@ -2067,7 +2141,7 @@ function doPost(e) {
           // 최신 글 내용과 완료 상태를 함께 즉시 저장하여 누락 방지
           queueFieldUpdate(currentDay, textProp, textareaEl.value, false);
           queueFieldUpdate(currentDay, doneProp, true, true);
-          showToast(`${myName} 작성 완료! 이제 수정할 수 없습니다.`);
+          showToast(`${myName} 작성 완료! 수정이 필요하면 '수정' 버튼을 눌러주세요.`);
           renderDay();
         };
       }
@@ -2075,10 +2149,11 @@ function doPost(e) {
       if (document.activeElement !== textareaEl) {
         textareaEl.value = day[textProp] || '';
       }
-      // 작성 완료되었거나 내 칸이 아닌 경우 읽기 전용(수정 불가) 처리
-      textareaEl.readOnly = isDone || !isMine;
+      // 작성 완료 상태에서는 수정 버튼을 누른 경우에만 편집 가능
+      const canEdit = isMine && (!isDone || isEditing);
+      textareaEl.readOnly = !canEdit;
       textareaEl.oninput = () => {
-        if (isDone || !isMine) return;
+        if (!canEdit) return;
         const currentDay = getActiveDay()?.day || day;
         queueFieldUpdate(currentDay, textProp, textareaEl.value);
       };
@@ -2126,44 +2201,83 @@ function doPost(e) {
       renderWriterSection(day, 'ignacio');
       renderWriterSection(day, 'albina');
 
-      // 10분 대화 완료 & 소감
+      // 10분 대화 완료 & 소감 (완료 시 잠금 + 수정 버튼으로 편집)
       const talkStatus = document.getElementById('talkStatus');
+      const talkEditBtn = document.getElementById('talkEditBtn');
       const talkBtn = document.getElementById('talkDoneBtn');
       const talkNotes = document.getElementById('talkNotes');
       const summaryInput = document.getElementById('oneLineSummary');
 
-      talkStatus.textContent = day.talkDone ? '완료' : '대기';
-      talkStatus.className = 'status-pill' + (day.talkDone ? ' done' : '');
+      const isTalkDone = !!day.talkDone;
+      const isTalkEditing = isTalkDone && !!editingWriters.talk;
 
-      if (day.talkDone) {
-        talkBtn.textContent = '대화 완료됨 (취소)';
-        talkBtn.className = 'complete-btn is-done';
+      talkStatus.textContent = isTalkEditing ? '수정 중' : (isTalkDone ? '완료' : '대기');
+      talkStatus.className = 'status-pill' + (isTalkDone && !isTalkEditing ? ' done' : '');
+
+      if (isTalkDone && !isTalkEditing) {
+        talkEditBtn.classList.remove('hidden');
+        talkEditBtn.onclick = () => {
+          editingWriters.talk = true;
+          renderDay();
+          talkNotes.focus();
+          showToast("10분 대화 소감 수정 모드입니다. 수정 후 '수정 완료'를 눌러주세요.");
+        };
+      } else {
+        talkEditBtn.classList.add('hidden');
+        talkEditBtn.onclick = null;
+      }
+
+      if (isTalkEditing) {
+        talkBtn.textContent = '수정 완료';
+        talkBtn.className = 'complete-btn';
         talkBtn.disabled = false;
         talkBtn.onclick = () => {
-          queueFieldUpdate(day, 'talkDone', false, true);
-          showToast('10분 대화 완료가 취소되었습니다.');
+          const currentDay = getActiveDay()?.day || day;
+          queueFieldUpdate(currentDay, 'talkNotes', talkNotes.value, false);
+          queueFieldUpdate(currentDay, 'oneLineSummary', summaryInput.value, true);
+          editingWriters.talk = false;
+          showToast('10분 대화 소감이 수정 완료되었습니다.');
           renderDay();
         };
+      } else if (isTalkDone) {
+        talkBtn.textContent = '대화 완료됨 🔒';
+        talkBtn.className = 'complete-btn is-done';
+        talkBtn.disabled = true;
+        talkBtn.onclick = null;
       } else {
         talkBtn.textContent = '대화 완료';
         talkBtn.className = 'complete-btn';
         talkBtn.disabled = false;
         talkBtn.onclick = () => {
-          queueFieldUpdate(day, 'talkDone', true, true);
-          showToast('10분 대화 완료! 홈 화면으로 이동합니다.');
-          switchTab('dashboard');
+          const currentDay = getActiveDay()?.day || day;
+          queueFieldUpdate(currentDay, 'talkNotes', talkNotes.value, false);
+          queueFieldUpdate(currentDay, 'oneLineSummary', summaryInput.value, false);
+          queueFieldUpdate(currentDay, 'talkDone', true, true);
+          showToast('10분 대화 완료되었습니다.');
+          renderDay();
         };
       }
 
+      const canEditTalk = !isTalkDone || isTalkEditing;
       if (document.activeElement !== talkNotes) {
         talkNotes.value = day.talkNotes || '';
       }
-      talkNotes.oninput = () => queueFieldUpdate(day, 'talkNotes', talkNotes.value);
+      talkNotes.readOnly = !canEditTalk;
+      talkNotes.oninput = () => {
+        if (!canEditTalk) return;
+        const currentDay = getActiveDay()?.day || day;
+        queueFieldUpdate(currentDay, 'talkNotes', talkNotes.value);
+      };
 
       if (document.activeElement !== summaryInput) {
         summaryInput.value = day.oneLineSummary || '';
       }
-      summaryInput.oninput = () => queueFieldUpdate(day, 'oneLineSummary', summaryInput.value);
+      summaryInput.readOnly = !canEditTalk;
+      summaryInput.oninput = () => {
+        if (!canEditTalk) return;
+        const currentDay = getActiveDay()?.day || day;
+        queueFieldUpdate(currentDay, 'oneLineSummary', summaryInput.value);
+      };
     }
 
     // =========================================================
