@@ -1103,69 +1103,17 @@
   <div id="toast" class="toast"></div>
 
   <script>
-    // 배포 후 두 분 모두 바로 연결되게 하려면 아래 따옴표 안에 웹 앱 URL을 직접 넣어도 됩니다.
-    const DEFAULT_GAS_URL = '[https://script.google.com/macros/s/.../exec](https://script.google.com/macros/s/.../exec)';
+    // 배포 후 두 분 모두 바로 연결되도록 고정된 Google Apps Script 웹 앱 URL
+    const DEFAULT_GAS_URL = 'https://script.google.com/macros/s/AKfycbwlXjbpMfTfmzxUCWAqadvr1rn9rJtbXRCN7OrWJcycCRLWjR_Soag5bN_36jeyYns1/exec';
     const SHEET_URL_KEY = 'ten_and_ten_gas_url_v1';
     const STORAGE_KEY = 'ten_and_ten_couple_data_v2';
-    const POLL_INTERVAL_MS = 5000; // 5초마다 상대방의 새 기록을 자동으로 불러옴
+    const POLL_INTERVAL_MS = 5000;
+
+    const WEEKDAYS_KO = ['일', '월', '화', '수', '목', '금', '토'];
 
     const defaultData = {
       days: []
     };
-
-    /**
-     * 해당 날짜 객체에 실제 작성된 내용이나 완료 기록이 있는지 확인합니다.
-     */
-    function hasDayContent(d) {
-      if (!d) return false;
-      return !!(
-        d.ignacioDone || d.albinaDone || d.talkDone ||
-        (d.ignacioText || '').trim() ||
-        (d.albinaText || '').trim() ||
-        (d.talkNotes || '').trim() ||
-        (d.oneLineSummary || '').trim()
-      );
-    }
-
-    /**
-     * YYYY-MM-DD 문자열을 '26년 12월 25일(금)' 형식으로 변환합니다.
-     */
-    function formatKoreanDate(dateStr, fallbackLabel = '') {
-      const weekdays = ['일', '월', '화', '수', '목', '금', '토'];
-      if (dateStr && /^\d{4}-\d{2}-\d{2}$/.test(dateStr)) {
-        const [y, m, d] = dateStr.split('-').map(Number);
-        const dt = new Date(y, m - 1, d);
-        if (!isNaN(dt.getTime())) {
-          return `${String(y).slice(-2)}년 ${m}월 ${d}일(${weekdays[dt.getDay()]})`;
-        }
-      }
-      // 구글 시트에서 긴 날짜 문자열(예: Fri Dec 25 2026 ...)로 넘어온 경우 보정
-      if (fallbackLabel && /[A-Za-z]{3}\s+[A-Za-z]{3}\s+\d{1,2}\s+\d{4}/.test(fallbackLabel)) {
-        const dt = new Date(fallbackLabel);
-        if (!isNaN(dt.getTime())) {
-          return `${String(dt.getFullYear()).slice(-2)}년 ${dt.getMonth() + 1}월 ${dt.getDate()}일(${weekdays[dt.getDay()]})`;
-        }
-      }
-      return fallbackLabel || dateStr || '날짜 미정';
-    }
-
-    /**
-     * 탭과 대시보드에 표시할 짧은 날짜 라벨을 반환합니다.
-     */
-    function getDayDisplayLabel(day) {
-      return formatKoreanDate(day.date, day.label);
-    }
-
-    /**
-     * 오늘 날짜를 로컬 기준 YYYY-MM-DD 문자열로 반환합니다.
-     */
-    function getTodayDateString() {
-      const now = new Date();
-      const y = now.getFullYear();
-      const m = String(now.getMonth() + 1).padStart(2, '0');
-      const d = String(now.getDate()).padStart(2, '0');
-      return `${y}-${m}-${d}`;
-    }
 
     // 구글 시트 Apps Script에 붙여넣을 서버 코드
     const APPS_SCRIPT_CODE = `const SHEET_NAME = 'TEN_AND_TEN';
@@ -1236,7 +1184,6 @@ function doGet() {
 }
 
 function doPost(e) {
-  // 동시 저장 시 충돌 방지를 위한 스크립트 잠금
   const lock = LockService.getScriptLock();
   if (!lock.tryLock(10000)) {
     return jsonOutput({ ok: false, error: 'busy' });
@@ -1252,14 +1199,12 @@ function doPost(e) {
       return jsonOutput({ ok: true, days: days });
     }
 
-    // 새 날짜 탭 병합
     if (Array.isArray(body.newDays)) {
       body.newDays.forEach(nd => {
         if (!days.some(d => d.id === nd.id)) days.push(nd);
       });
     }
 
-    // 변경된 필드만 부분 병합 (동시 작성 시 상대방 글 보호)
     if (Array.isArray(body.patches)) {
       body.patches.forEach(p => {
         const target = days.find(d => d.id === p.dayId);
@@ -1278,31 +1223,96 @@ function doPost(e) {
   }
 }`;
 
+    // =========================================================
+    // 상태 변수 및 초기화
+    // =========================================================
     let state = loadLocalState();
-    let currentTab = 'dashboard';
-    let homeSubTab = 'calendar'; // 'calendar' | 'summary'
+    let currentTab = 'dashboard'; // 'dashboard' 또는 날짜 ID (YYYY-MM-DD)
+    let homeSubTab = 'calendar';  // 'calendar' 또는 'summary'
     let summarySearchQuery = '';
-    let draftDay = null; // 아직 내용이 없어 저장되지 않은 임시 날짜 객체
+    let draftDay = null;          // 빈 날짜 클릭 시 임시 보관 (입력 시 정식 저장)
+    let openedWriter = null;      // 비공개 상태에서 현재 열어둔 작성자 ('ignacio' | 'albina' | null)
+
+    const todayNow = new Date();
+    let calYear = todayNow.getFullYear();
+    let calMonth = todayNow.getMonth();
+
     let gasUrl = localStorage.getItem(SHEET_URL_KEY) || DEFAULT_GAS_URL;
 
-    // 달력 현재 표시 중인 연/월 (기본: 오늘 기준)
-    const todayInit = new Date();
-    let calendarYear = todayInit.getFullYear();
-    let calendarMonth = todayInit.getMonth(); // 0 ~ 11
-
-    // 동시 편집 시 충돌을 방지하기 위한 필드 단위 변경 큐
+    // 동시 편집 충돌 방지용 필드 단위 패치 큐
     const dirtyPatches = new Map();
     const inFlightPatches = new Map();
-    const unlockedEditors = new Set(); // 두 명 모두 완료 전, 본인이 열어둔 글쓰기 칸 추적
     let pendingNewDays = [];
     let isFlushing = false;
     let saveTimer = null;
     let pollTimer = null;
     let toastTimer = null;
 
+    // =========================================================
+    // 날짜 및 문자열 유틸리티
+    // =========================================================
+    function toYmd(dateObj) {
+      const y = dateObj.getFullYear();
+      const m = String(dateObj.getMonth() + 1).padStart(2, '0');
+      const d = String(dateObj.getDate()).padStart(2, '0');
+      return `${y}-${m}-${d}`;
+    }
+
+    function parseYmd(ymd) {
+      if (!ymd || typeof ymd !== 'string') return null;
+      const m = ymd.match(/^(\d{4})-(\d{1,2})-(\d{1,2})/);
+      if (!m) return null;
+      const dt = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+      return Number.isNaN(dt.getTime()) ? null : dt;
+    }
+
     /**
-     * 화면 하단에 짧은 알림 토스트 메시지를 표시합니다.
+     * YYYY-MM-DD 형식의 날짜를 '26년 12월 25일(금)' 형태로 변환합니다.
      */
+    function formatShortKoreanDate(ymd, fallbackLabel = '') {
+      const dt = parseYmd(ymd);
+      if (!dt) return fallbackLabel || ymd || '날짜';
+      const yy = String(dt.getFullYear()).slice(-2);
+      const month = dt.getMonth() + 1;
+      const day = dt.getDate();
+      const dow = WEEKDAYS_KO[dt.getDay()];
+      return `${yy}년 ${month}월 ${day}일(${dow})`;
+    }
+
+    function normalizeDay(d) {
+      const dateStr = d.date || (parseYmd(d.id) ? d.id : '');
+      return {
+        id: d.id || dateStr || ('day-' + Date.now()),
+        label: formatShortKoreanDate(dateStr, d.label),
+        date: dateStr,
+        ignacioText: d.ignacioText || '',
+        ignacioDone: !!d.ignacioDone,
+        albinaText: d.albinaText || '',
+        albinaDone: !!d.albinaDone,
+        talkNotes: d.talkNotes || '',
+        talkDone: !!d.talkDone,
+        oneLineSummary: d.oneLineSummary || '',
+        author: d.author || '이냐시오 ♡ 알비나 함께'
+      };
+    }
+
+    function escapeHtml(str) {
+      return String(str || '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+    }
+
+    function highlightText(text, query) {
+      const safe = escapeHtml(text);
+      if (!query) return safe;
+      const escapedQuery = query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const regex = new RegExp(`(${escapedQuery})`, 'gi');
+      return safe.replace(regex, '<mark class="summary-highlight">$1</mark>');
+    }
+
     function showToast(message) {
       const el = document.getElementById('toast');
       el.textContent = message;
@@ -1311,70 +1321,27 @@ function doPost(e) {
       toastTimer = setTimeout(() => el.classList.remove('show'), 2500);
     }
 
-    /**
-     * 로컬 스토리지에서 저장된 상태를 불러옵니다.
-     */
+    // =========================================================
+    // 로컬 스토리지 & 구글 시트 동기화
+    // =========================================================
     function loadLocalState() {
       try {
         const raw = localStorage.getItem(STORAGE_KEY);
         if (!raw) return structuredClone(defaultData);
         const parsed = JSON.parse(raw);
-        return { days: Array.isArray(parsed?.days) ? parsed.days : [] };
+        const days = Array.isArray(parsed.days) ? parsed.days.map(normalizeDay) : [];
+        return { days };
       } catch {
         return structuredClone(defaultData);
       }
     }
 
-    /**
-     * 현재 상태를 로컬 스토리지에 저장합니다.
-     */
     function saveLocalState() {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
     }
 
-    /**
-     * 현재 보고 있는 날짜 객체(저장된 기록 또는 작성 전 임시 객체)를 반환합니다.
-     */
-    function getActiveDay() {
-      const saved = state.days.find(d => d.id === currentTab);
-      if (saved) return saved;
-      if (draftDay && draftDay.id === currentTab) return draftDay;
-      return null;
-    }
-
-    /**
-     * 임시 상태(draftDay)였던 날짜에 실제 입력/완료가 발생하면 정식 기록으로 승격합니다.
-     */
-    function ensureDayPersisted(dayId) {
-      if (draftDay && draftDay.id === dayId) {
-        if (!state.days.some(d => d.id === dayId)) {
-          state.days.push(draftDay);
-          if (gasUrl && !pendingNewDays.some(d => d.id === dayId)) {
-            pendingNewDays.push({ ...draftDay });
-          }
-        }
-        draftDay = null;
-        const delBtn = document.getElementById('deleteDayBtn');
-        if (delBtn) delBtn.classList.remove('hidden');
-      }
-    }
-
-    /**
-     * 특정 필드가 변경되었을 때 로컬에 저장하고 구글 시트 부분 동기화를 예약합니다.
-     */
-    function queueFieldUpdate(dayId, field, value) {
-      ensureDayPersisted(dayId);
-      saveLocalState();
-      if (!gasUrl) return;
-      dirtyPatches.set(`${dayId}::${field}`, { dayId, field, value });
-      setSyncBadge('구글 시트에 저장 중...', 'syncing');
-      clearTimeout(saveTimer);
-      saveTimer = setTimeout(flushToSheet, 700);
-    }
-
     function setSyncBadge(text, cls) {
       const el = document.getElementById('syncStatus');
-      if (!el) return;
       el.textContent = text;
       el.className = 'sync-status ' + cls;
     }
@@ -1385,12 +1352,43 @@ function doPost(e) {
     }
 
     /**
-     * 서버(구글 시트)에서 내려온 데이터를 현재 로컬 상태와 안전하게 병합합니다.
-     * 사용자가 현재 입력 중이거나 전송 대기 중인 필드는 덮어쓰지 않습니다.
+     * 임시 날짜(draftDay)에 첫 입력이 발생하면 정식 기록(state.days)으로 승격합니다.
      */
+    function ensureDayCommitted(day) {
+      const exists = state.days.some(d => d.id === day.id);
+      if (!exists) {
+        state.days.push(day);
+        state.days.sort((a, b) => (a.date || a.id).localeCompare(b.date || b.id));
+        if (draftDay && draftDay.id === day.id) {
+          draftDay = null;
+        }
+        if (gasUrl) {
+          pendingNewDays.push(day);
+        }
+        const delBtn = document.getElementById('deleteDayBtn');
+        if (delBtn) delBtn.classList.remove('hidden');
+      }
+    }
+
+    function queueFieldUpdate(day, field, value, immediate = false) {
+      ensureDayCommitted(day);
+      day[field] = value;
+      saveLocalState();
+      if (!gasUrl) return;
+      dirtyPatches.set(`${day.id}::${field}`, { dayId: day.id, field, value });
+      setSyncBadge('구글 시트에 저장 중...', 'syncing');
+      clearTimeout(saveTimer);
+      if (immediate) {
+        flushToSheet();
+      } else {
+        saveTimer = setTimeout(flushToSheet, 700);
+      }
+    }
+
     function mergeServerDays(serverDays) {
       if (!Array.isArray(serverDays)) return;
-      const merged = serverDays.map(sDay => {
+      const normalizedServer = serverDays.map(normalizeDay);
+      const merged = normalizedServer.map(sDay => {
         const localDay = state.days.find(d => d.id === sDay.id);
         const result = { ...sDay };
         if (localDay) {
@@ -1406,18 +1404,16 @@ function doPost(e) {
 
       pendingNewDays.forEach(nd => {
         if (!merged.some(d => d.id === nd.id)) {
-          merged.push(nd);
+          merged.push(normalizeDay(nd));
         }
       });
 
+      merged.sort((a, b) => (a.date || a.id).localeCompare(b.date || b.id));
       state.days = merged;
       saveLocalState();
       render();
     }
 
-    /**
-     * 변경된 필드(patch)만 구글 시트로 전송하여 동시 편집 시 충돌을 방지합니다.
-     */
     async function flushToSheet() {
       if (!gasUrl || isFlushing) return;
       if (dirtyPatches.size === 0 && pendingNewDays.length === 0) return;
@@ -1467,12 +1463,9 @@ function doPost(e) {
       }
     }
 
-    /**
-     * 구글 시트 전체 데이터를 초기화/업로드할 때 사용합니다 (최초 연결 또는 기록 삭제).
-     */
     async function replaceAllInSheet() {
       if (!gasUrl) return;
-      setSyncBadge('구글 시트에 전체 데이터 반영 중...', 'syncing');
+      setSyncBadge('구글 시트에 반영 중...', 'syncing');
       try {
         const res = await fetch(gasUrl, {
           method: 'POST',
@@ -1488,9 +1481,6 @@ function doPost(e) {
       }
     }
 
-    /**
-     * 구글 시트에서 최신 데이터를 가져와 화면에 반영합니다.
-     */
     async function fetchFromSheet(isInitial = false) {
       if (!gasUrl) return;
       try {
@@ -1499,10 +1489,8 @@ function doPost(e) {
         if (data && data.ok && Array.isArray(data.days)) {
           if (data.days.length === 0 && isInitial && state.days.length > 0) {
             await replaceAllInSheet();
-          } else if (data.days.length > 0) {
+          } else {
             mergeServerDays(data.days);
-            setSyncBadge(`구글 시트 실시간 동기화됨 ✓ (${formatNowTime()})`, 'ok');
-          } else if (isInitial) {
             setSyncBadge(`구글 시트 실시간 동기화됨 ✓ (${formatNowTime()})`, 'ok');
           }
         }
@@ -1519,14 +1507,11 @@ function doPost(e) {
       showToast('구글 시트와 동기화되었습니다.');
     }
 
-    /**
-     * 구글 시트 실시간 동기화(초기 로드 + 주기적 폴링)를 시작합니다.
-     */
     function startSheetSync() {
       clearInterval(pollTimer);
       const syncBtn = document.getElementById('manualSyncBtn');
       if (gasUrl) {
-        if (syncBtn) syncBtn.classList.remove('hidden');
+        syncBtn.classList.remove('hidden');
         setSyncBadge('구글 시트 연결 중...', 'syncing');
         fetchFromSheet(true);
         pollTimer = setInterval(() => {
@@ -1535,13 +1520,15 @@ function doPost(e) {
           }
         }, POLL_INTERVAL_MS);
       } else {
-        if (syncBtn) syncBtn.classList.add('hidden');
+        syncBtn.classList.add('hidden');
         setSyncBadge('로컬 저장 모드 (구글 시트 미연결)', 'local');
       }
       render();
     }
 
-    /* 구글 시트 연동 설정 모달 제어 */
+    // =========================================================
+    // 구글 시트 연동 설정 모달
+    // =========================================================
     function openSheetModal() {
       document.getElementById('gasCodePreview').value = APPS_SCRIPT_CODE;
       document.getElementById('sheetUrlInput').value = gasUrl || '';
@@ -1586,12 +1573,385 @@ function doPost(e) {
       showToast('구글 시트 연결이 해제되었습니다.');
     }
 
-    /* 기록 삭제 모달 제어 */
+    // =========================================================
+    // 화면 전환 (홈 / 상세 / 홈 서브탭)
+    // =========================================================
+    function switchTab(tabId) {
+      currentTab = tabId;
+      openedWriter = null;
+      if (tabId === 'dashboard') {
+        draftDay = null;
+      }
+      render();
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    }
+
+    function switchHomeSubTab(subTab) {
+      homeSubTab = subTab;
+      renderDashboard();
+    }
+
+    // =========================================================
+    // 홈 화면: KPI, 달력, 오늘의 한 줄 요약 (최근 7일 + 전체 검색)
+    // =========================================================
+    function changeCalendarMonth(delta) {
+      calMonth += delta;
+      if (calMonth < 0) {
+        calMonth = 11;
+        calYear -= 1;
+      } else if (calMonth > 11) {
+        calMonth = 0;
+        calYear += 1;
+      }
+      renderCalendar();
+    }
+
+    function goCalendarToday() {
+      const now = new Date();
+      calYear = now.getFullYear();
+      calMonth = now.getMonth();
+      renderCalendar();
+    }
+
+    function openDateFromCalendar(ymd) {
+      const existing = state.days.find(d => d.date === ymd || d.id === ymd);
+      if (existing) {
+        draftDay = null;
+        currentTab = existing.id;
+      } else {
+        draftDay = normalizeDay({
+          id: ymd,
+          date: ymd,
+          label: formatShortKoreanDate(ymd)
+        });
+        currentTab = draftDay.id;
+      }
+      openedWriter = null;
+      render();
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    }
+
+    function renderCalendar() {
+      document.getElementById('calendarMonthTitle').textContent = `${calYear}년 ${calMonth + 1}월`;
+      const grid = document.getElementById('calendarGrid');
+      grid.innerHTML = '';
+
+      const firstDay = new Date(calYear, calMonth, 1).getDay();
+      const daysInMonth = new Date(calYear, calMonth + 1, 0).getDate();
+      const todayYmd = toYmd(new Date());
+
+      const dayMap = new Map();
+      state.days.forEach(d => {
+        if (d.date) dayMap.set(d.date, d);
+        else if (parseYmd(d.id)) dayMap.set(d.id, d);
+      });
+
+      for (let i = 0; i < firstDay; i++) {
+        const empty = document.createElement('div');
+        empty.className = 'calendar-cell empty';
+        grid.appendChild(empty);
+      }
+
+      for (let dayNum = 1; dayNum <= daysInMonth; dayNum++) {
+        const ymd = `${calYear}-${String(calMonth + 1).padStart(2, '0')}-${String(dayNum).padStart(2, '0')}`;
+        const dow = (firstDay + dayNum - 1) % 7;
+        const record = dayMap.get(ymd);
+
+        const cell = document.createElement('div');
+        cell.className = 'calendar-cell';
+        if (dow === 0) cell.classList.add('sun');
+        if (dow === 6) cell.classList.add('sat');
+        if (ymd === todayYmd) cell.classList.add('is-today');
+
+        if (record) {
+          cell.classList.add('has-record');
+          if (record.ignacioDone && record.albinaDone && record.talkDone) {
+            cell.classList.add('all-done');
+          }
+        }
+
+        const numEl = document.createElement('div');
+        numEl.className = 'cal-day-num';
+        numEl.textContent = dayNum;
+
+        const dotsEl = document.createElement('div');
+        dotsEl.className = 'cal-dots';
+        if (record) {
+          if (record.ignacioDone) {
+            const dot = document.createElement('span');
+            dot.className = 'cal-dot ig';
+            dot.title = '이냐시오 완료';
+            dotsEl.appendChild(dot);
+          }
+          if (record.albinaDone) {
+            const dot = document.createElement('span');
+            dot.className = 'cal-dot al';
+            dot.title = '알비나 완료';
+            dotsEl.appendChild(dot);
+          }
+          if (record.talkDone) {
+            const dot = document.createElement('span');
+            dot.className = 'cal-dot tk';
+            dot.title = '10분 대화 완료';
+            dotsEl.appendChild(dot);
+          }
+        }
+
+        cell.appendChild(numEl);
+        cell.appendChild(dotsEl);
+        cell.onclick = () => openDateFromCalendar(ymd);
+        grid.appendChild(cell);
+      }
+    }
+
+    function handleSummarySearch(val) {
+      summarySearchQuery = val;
+      const clearBtn = document.getElementById('summarySearchClear');
+      if (clearBtn) {
+        clearBtn.classList.toggle('hidden', !val.trim());
+      }
+      renderSummaryList();
+    }
+
+    function clearSummarySearch() {
+      summarySearchQuery = '';
+      const input = document.getElementById('summarySearchInput');
+      if (input) input.value = '';
+      const clearBtn = document.getElementById('summarySearchClear');
+      if (clearBtn) clearBtn.classList.add('hidden');
+      renderSummaryList();
+    }
+
+    /**
+     * 오늘의 한 줄 요약 모아보기:
+     * - 검색어가 없으면 오늘 기준 최근 7일(오늘 포함) 기록만 표시
+     * - 검색어가 있으면 전체 기간에서 날짜·요약 내용 검색
+     */
+    function renderSummaryList() {
+      const container = document.getElementById('summaryListContainer');
+      const scopeBadge = document.getElementById('summaryScopeBadge');
+      const query = summarySearchQuery.trim();
+      const lowerQuery = query.toLowerCase();
+
+      const withSummary = state.days
+        .filter(d => d.oneLineSummary && d.oneLineSummary.trim())
+        .sort((a, b) => (b.date || b.id).localeCompare(a.date || a.id));
+
+      let filtered = [];
+      if (query) {
+        filtered = withSummary.filter(d => {
+          const label = formatShortKoreanDate(d.date || d.id, d.label).toLowerCase();
+          const summary = d.oneLineSummary.toLowerCase();
+          const rawDate = (d.date || d.id).toLowerCase();
+          return summary.includes(lowerQuery) || label.includes(lowerQuery) || rawDate.includes(lowerQuery);
+        });
+        if (scopeBadge) scopeBadge.textContent = `전체 검색 결과 ${filtered.length}건`;
+      } else {
+        const end = new Date();
+        end.setHours(23, 59, 59, 999);
+        const start = new Date(end);
+        start.setDate(start.getDate() - 6);
+        start.setHours(0, 0, 0, 0);
+
+        filtered = withSummary.filter(d => {
+          const dt = parseYmd(d.date || d.id);
+          if (!dt) return false;
+          return dt >= start && dt <= end;
+        });
+        if (scopeBadge) scopeBadge.textContent = '최근 7일';
+      }
+
+      container.innerHTML = '';
+
+      if (filtered.length === 0) {
+        const empty = document.createElement('div');
+        empty.className = 'summary-empty';
+        if (query) {
+          empty.textContent = `'${query}'에 해당하는 한 줄 요약이 없습니다.`;
+        } else if (withSummary.length > 0) {
+          empty.innerHTML = `최근 일주일 이내에 작성된 한 줄 요약이 없어요.<br>이전 기록 <strong>${withSummary.length}건</strong>은 위 검색창에서 찾아볼 수 있습니다.`;
+        } else {
+          empty.innerHTML = '아직 작성된 한 줄 요약이 없어요.<br>달력에서 날짜를 눌러 오늘의 이야기를 남겨보세요.';
+        }
+        container.appendChild(empty);
+        return;
+      }
+
+      filtered.forEach(d => {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'summary-item';
+        const displayDate = formatShortKoreanDate(d.date || d.id, d.label);
+        btn.innerHTML = `
+          <span class="summary-item-date">${highlightText(displayDate, query)}</span>
+          <span class="summary-item-text">${highlightText(d.oneLineSummary, query)}</span>
+        `;
+        btn.onclick = () => switchTab(d.id);
+        container.appendChild(btn);
+      });
+    }
+
+    function renderDashboard() {
+      const totalDays = state.days.length;
+      const talkCount = state.days.filter(d => d.talkDone).length;
+      document.getElementById('kpiDays').textContent = `${totalDays}일`;
+      document.getElementById('kpiTalk').textContent = `${talkCount}회`;
+
+      const isCal = homeSubTab === 'calendar';
+      document.getElementById('homeTabCalendar').classList.toggle('active', isCal);
+      document.getElementById('homeTabSummary').classList.toggle('active', !isCal);
+      document.getElementById('calendarSection').classList.toggle('hidden', !isCal);
+      document.getElementById('summarySection').classList.toggle('hidden', isCal);
+
+      if (isCal) {
+        renderCalendar();
+      } else {
+        renderSummaryList();
+      }
+    }
+
+    // =========================================================
+    // 날짜별 상세 화면 (비공개 글쓰기 + 동시 공개 + 완료 시 홈 이동)
+    // =========================================================
+    function getActiveDay() {
+      const found = state.days.find(d => d.id === currentTab);
+      if (found) return found;
+      if (draftDay && draftDay.id === currentTab) return draftDay;
+      return null;
+    }
+
+    function renderWriterSection(day, who) {
+      const isIg = who === 'ignacio';
+      const myName = isIg ? '이냐시오' : '알비나';
+      const partnerName = isIg ? '알비나' : '이냐시오';
+      const doneProp = isIg ? 'ignacioDone' : 'albinaDone';
+      const textProp = isIg ? 'ignacioText' : 'albinaText';
+
+      const statusEl = document.getElementById(isIg ? 'ignacioStatus' : 'albinaStatus');
+      const btnEl = document.getElementById(isIg ? 'ignacioDoneBtn' : 'albinaDoneBtn');
+      const blindEl = document.getElementById(isIg ? 'ignacioBlind' : 'albinaBlind');
+      const textareaEl = document.getElementById(isIg ? 'ignacioText' : 'albinaText');
+
+      const bothDone = !!(day.ignacioDone && day.albinaDone);
+      const myDone = !!day[doneProp];
+
+      statusEl.textContent = myDone ? '완료' : '대기';
+      statusEl.className = 'status-pill' + (myDone ? ' done' : '');
+
+      btnEl.textContent = myDone ? '작성 완료됨 (취소)' : '작성 완료';
+      btnEl.className = 'complete-btn' + (myDone ? ' is-done' : '');
+      btnEl.onclick = () => {
+        const nextDone = !day[doneProp];
+        queueFieldUpdate(day, doneProp, nextDone, true);
+        if (nextDone) {
+          showToast(`${myName} 작성 완료! 홈 화면으로 이동합니다.`);
+          switchTab('dashboard');
+        } else {
+          openedWriter = who;
+          showToast(`${myName} 작성 완료가 취소되었습니다.`);
+          renderDay(day);
+        }
+      };
+
+      if (document.activeElement !== textareaEl) {
+        textareaEl.value = day[textProp] || '';
+      }
+      textareaEl.oninput = () => {
+        queueFieldUpdate(day, textProp, textareaEl.value);
+      };
+
+      // 두 명 모두 완료되었거나, 아직 완료 전 상태에서 본인이 직접 열기를 누른 경우에만 텍스트 입력창 표시
+      const showTextarea = bothDone || (!myDone && openedWriter === who);
+      if (showTextarea) {
+        blindEl.classList.add('hidden');
+        textareaEl.classList.remove('hidden');
+      } else {
+        textareaEl.classList.add('hidden');
+        blindEl.classList.remove('hidden');
+        if (myDone) {
+          blindEl.innerHTML = `
+            <strong>🔒 ${myName}의 글쓰기가 완료되었습니다</strong>
+            ${partnerName}도 작성을 완료하면 두 분의 글이 함께 공개됩니다.
+          `;
+        } else {
+          blindEl.innerHTML = `
+            <strong>🔒 ${myName}의 10분 글쓰기 (비공개)</strong>
+            두 분 모두 작성을 완료하기 전까지 내용은 서로에게 가려집니다.<br>
+            <button type="button" class="blind-open-btn" id="openBtn_${who}">${myName} 글쓰기 열기</button>
+          `;
+          const openBtn = document.getElementById(`openBtn_${who}`);
+          if (openBtn) {
+            openBtn.onclick = () => {
+              openedWriter = who;
+              renderDay(day);
+              textareaEl.focus();
+            };
+          }
+        }
+      }
+    }
+
+    function renderDay(day) {
+      const displayTitle = formatShortKoreanDate(day.date || day.id, day.label);
+      document.getElementById('dayTitleText').textContent = displayTitle;
+
+      const isSaved = state.days.some(d => d.id === day.id);
+      document.getElementById('deleteDayBtn').classList.toggle('hidden', !isSaved);
+
+      const bothDone = !!(day.ignacioDone && day.albinaDone);
+      document.getElementById('promptBanner').textContent = bothDone
+        ? '💌 두 분 모두 작성을 완료했어요! 서로의 마음을 읽고 10분 대화를 나눠보세요.'
+        : '💌 오늘 내가 하고 싶은 말은.. (두 분 모두 작성 완료 시 서로의 글이 공개됩니다)';
+
+      renderWriterSection(day, 'ignacio');
+      renderWriterSection(day, 'albina');
+
+      // 10분 대화 완료 & 소감
+      const talkStatusEl = document.getElementById('talkStatus');
+      const talkBtnEl = document.getElementById('talkDoneBtn');
+      const talkNotesEl = document.getElementById('talkNotes');
+      const summaryEl = document.getElementById('oneLineSummary');
+
+      talkStatusEl.textContent = day.talkDone ? '완료' : '대기';
+      talkStatusEl.className = 'status-pill' + (day.talkDone ? ' done' : '');
+
+      talkBtnEl.textContent = day.talkDone ? '대화 완료됨 (취소)' : '대화 완료';
+      talkBtnEl.className = 'complete-btn' + (day.talkDone ? ' is-done' : '');
+      talkBtnEl.onclick = () => {
+        const nextDone = !day.talkDone;
+        queueFieldUpdate(day, 'talkDone', nextDone, true);
+        if (nextDone) {
+          showToast('10분 대화 완료! 홈 화면으로 이동합니다.');
+          switchTab('dashboard');
+        } else {
+          showToast('대화 완료 상태가 취소되었습니다.');
+          renderDay(day);
+        }
+      };
+
+      if (document.activeElement !== talkNotesEl) {
+        talkNotesEl.value = day.talkNotes || '';
+      }
+      talkNotesEl.oninput = () => {
+        queueFieldUpdate(day, 'talkNotes', talkNotesEl.value);
+      };
+
+      if (document.activeElement !== summaryEl) {
+        summaryEl.value = day.oneLineSummary || '';
+      }
+      summaryEl.oninput = () => {
+        queueFieldUpdate(day, 'oneLineSummary', summaryEl.value);
+      };
+    }
+
+    // =========================================================
+    // 기록 삭제 모달
+    // =========================================================
     function openDeleteModal() {
       const day = getActiveDay();
       if (!day) return;
-      document.getElementById('deleteModalDesc').textContent =
-        `'${getDayDisplayLabel(day)}' 기록을 삭제할까요? 삭제된 내용은 복구할 수 없습니다.`;
+      const title = formatShortKoreanDate(day.date || day.id, day.label);
+      document.getElementById('deleteModalDesc').textContent = `${title}의 기록을 삭제할까요? 삭제 후에는 되돌릴 수 없습니다.`;
       document.getElementById('deleteModal').classList.remove('hidden');
     }
 
@@ -1605,481 +1965,22 @@ function doPost(e) {
 
       state.days = state.days.filter(d => d.id !== day.id);
       pendingNewDays = pendingNewDays.filter(d => d.id !== day.id);
-      Array.from(dirtyPatches.keys()).forEach(k => {
-        if (k.startsWith(day.id + '::')) dirtyPatches.delete(k);
-      });
+      for (const key of Array.from(dirtyPatches.keys())) {
+        if (key.startsWith(`${day.id}::`)) dirtyPatches.delete(key);
+      }
 
       saveLocalState();
-      if (gasUrl) replaceAllInSheet();
-
+      if (gasUrl) {
+        replaceAllInSheet();
+      }
       closeDeleteModal();
-      switchTab('dashboard');
       showToast('기록이 삭제되었습니다.');
+      switchTab('dashboard');
     }
 
-    /* 월별 달력 제어 및 렌더링 */
-    function changeCalendarMonth(delta) {
-      calendarMonth += delta;
-      if (calendarMonth < 0) {
-        calendarMonth = 11;
-        calendarYear--;
-      } else if (calendarMonth > 11) {
-        calendarMonth = 0;
-        calendarYear++;
-      }
-      renderCalendar();
-    }
-
-    function goCalendarToday() {
-      const now = new Date();
-      calendarYear = now.getFullYear();
-      calendarMonth = now.getMonth();
-      renderCalendar();
-    }
-
-    function openCalendarDate(dateStr) {
-      const existing = state.days.find(d => d.date === dateStr || d.id === dateStr);
-      if (existing) {
-        draftDay = null;
-        switchTab(existing.id);
-        return;
-      }
-
-      // 내용이 입력되기 전까지는 임시 객체(draftDay)로만 열어 빈 기록 누적 방지
-      draftDay = {
-        id: dateStr,
-        label: formatKoreanDate(dateStr),
-        date: dateStr,
-        ignacioText: '',
-        ignacioDone: false,
-        albinaText: '',
-        albinaDone: false,
-        talkNotes: '',
-        talkDone: false,
-        oneLineSummary: '',
-        author: '이냐시오 ♡ 알비나 함께'
-      };
-      unlockedEditors.clear();
-      currentTab = dateStr;
-      render();
-    }
-
-    function renderCalendar() {
-      const titleEl = document.getElementById('calendarMonthTitle');
-      const gridEl = document.getElementById('calendarGrid');
-      if (!titleEl || !gridEl) return;
-
-      titleEl.textContent = `${calendarYear}년 ${calendarMonth + 1}월`;
-      gridEl.innerHTML = '';
-
-      const firstDay = new Date(calendarYear, calendarMonth, 1).getDay();
-      const lastDate = new Date(calendarYear, calendarMonth + 1, 0).getDate();
-      const todayStr = getTodayDateString();
-
-      // 날짜별 기록 빠른 조회용 맵
-      const dayMap = new Map();
-      state.days.forEach(d => {
-        const key = d.date || d.id;
-        if (key) dayMap.set(key, d);
-      });
-
-      for (let i = 0; i < firstDay; i++) {
-        const emptyCell = document.createElement('div');
-        emptyCell.className = 'calendar-cell empty';
-        gridEl.appendChild(emptyCell);
-      }
-
-      for (let dateNum = 1; dateNum <= lastDate; dateNum++) {
-        const mm = String(calendarMonth + 1).padStart(2, '0');
-        const dd = String(dateNum).padStart(2, '0');
-        const dateStr = `${calendarYear}-${mm}-${dd}`;
-        const dayOfWeek = new Date(calendarYear, calendarMonth, dateNum).getDay();
-        const record = dayMap.get(dateStr);
-        const recorded = hasDayContent(record);
-
-        const cell = document.createElement('div');
-        cell.className = 'calendar-cell';
-        if (dayOfWeek === 0) cell.classList.add('sun');
-        if (dayOfWeek === 6) cell.classList.add('sat');
-        if (dateStr === todayStr) cell.classList.add('is-today');
-        if (recorded) cell.classList.add('has-record');
-        if (record && record.ignacioDone && record.albinaDone && record.talkDone) {
-          cell.classList.add('all-done');
-        }
-
-        const numEl = document.createElement('div');
-        numEl.className = 'cal-day-num';
-        numEl.textContent = dateNum;
-
-        const dotsEl = document.createElement('div');
-        dotsEl.className = 'cal-dots';
-        if (record) {
-          if (record.ignacioDone) {
-            const dot = document.createElement('span');
-            dot.className = 'cal-dot ig';
-            dotsEl.appendChild(dot);
-          }
-          if (record.albinaDone) {
-            const dot = document.createElement('span');
-            dot.className = 'cal-dot al';
-            dotsEl.appendChild(dot);
-          }
-          if (record.talkDone) {
-            const dot = document.createElement('span');
-            dot.className = 'cal-dot tk';
-            dotsEl.appendChild(dot);
-          }
-        }
-
-        cell.appendChild(numEl);
-        cell.appendChild(dotsEl);
-        cell.onclick = () => openCalendarDate(dateStr);
-        gridEl.appendChild(cell);
-      }
-    }
-
-    function switchTab(tabId) {
-      if (currentTab !== tabId) {
-        unlockedEditors.clear();
-        if (tabId === 'dashboard') {
-          draftDay = null;
-        }
-      }
-      currentTab = tabId;
-      render();
-    }
-
-    function switchHomeSubTab(subTab) {
-      homeSubTab = subTab;
-      renderDashboard();
-    }
-
-    /**
-     * 한 줄 요약 검색 입력 처리
-     */
-    function handleSummarySearch(val) {
-      summarySearchQuery = val || '';
-      const clearBtn = document.getElementById('summarySearchClear');
-      if (clearBtn) {
-        clearBtn.classList.toggle('hidden', !summarySearchQuery.trim());
-      }
-      renderSummaryList();
-    }
-
-    /**
-     * 한 줄 요약 검색어 초기화
-     */
-    function clearSummarySearch() {
-      summarySearchQuery = '';
-      const input = document.getElementById('summarySearchInput');
-      const clearBtn = document.getElementById('summarySearchClear');
-      if (input) {
-        input.value = '';
-        input.focus();
-      }
-      if (clearBtn) clearBtn.classList.add('hidden');
-      renderSummaryList();
-    }
-
-    /**
-     * 검색어와 일치하는 텍스트 부분을 안전하게 하이라이트 노드로 구성합니다.
-     */
-    function appendHighlightedText(parentEl, text, query) {
-      if (!query) {
-        parentEl.textContent = text;
-        return;
-      }
-      const lowerText = text.toLowerCase();
-      const lowerQuery = query.toLowerCase();
-      let startIdx = 0;
-      let matchIdx = lowerText.indexOf(lowerQuery, startIdx);
-
-      while (matchIdx !== -1) {
-        if (matchIdx > startIdx) {
-          parentEl.appendChild(document.createTextNode(text.slice(startIdx, matchIdx)));
-        }
-        const mark = document.createElement('mark');
-        mark.className = 'summary-highlight';
-        mark.textContent = text.slice(matchIdx, matchIdx + query.length);
-        parentEl.appendChild(mark);
-        startIdx = matchIdx + query.length;
-        matchIdx = lowerText.indexOf(lowerQuery, startIdx);
-      }
-
-      if (startIdx < text.length) {
-        parentEl.appendChild(document.createTextNode(text.slice(startIdx)));
-      }
-    }
-
-    /**
-     * YYYY-MM-DD 날짜가 오늘 기준으로 최근 일주일(오늘 포함 7일) 이내인지 확인합니다.
-     */
-    function isWithinRecentWeek(dateStr) {
-      if (!dateStr || !/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) return false;
-      const [y, m, d] = dateStr.split('-').map(Number);
-      const target = new Date(y, m - 1, d);
-      if (isNaN(target.getTime())) return false;
-
-      const now = new Date();
-      const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-      const weekAgo = new Date(today);
-      weekAgo.setDate(today.getDate() - 6);
-
-      return target >= weekAgo && target <= today;
-    }
-
-    /**
-     * 오늘의 한 줄 요약 모아보기 탭 리스트를 렌더링합니다.
-     * 기본 화면은 최근 7일치만 표시하며, 검색 시 전체 기간에서 조회합니다.
-     */
-    function renderSummaryList() {
-      const container = document.getElementById('summaryListContainer');
-      const scopeBadge = document.getElementById('summaryScopeBadge');
-      if (!container) return;
-
-      const query = summarySearchQuery.trim();
-      const allItems = state.days
-        .filter(d => (d.oneLineSummary || '').trim())
-        .sort((a, b) => (b.date || b.id).localeCompare(a.date || a.id));
-
-      const items = query
-        ? allItems.filter(d => {
-            const label = getDayDisplayLabel(d).toLowerCase();
-            const text = (d.oneLineSummary || '').toLowerCase();
-            return label.includes(query.toLowerCase()) || text.includes(query.toLowerCase());
-          })
-        : allItems.filter(d => isWithinRecentWeek(d.date || d.id));
-
-      if (scopeBadge) {
-        scopeBadge.textContent = query
-          ? `전체 검색 결과 ${items.length}건`
-          : '최근 7일';
-      }
-
-      container.innerHTML = '';
-      if (allItems.length === 0) {
-        container.innerHTML = `
-          <div class="summary-empty">
-            아직 작성된 오늘의 한 줄 요약이 없어요.<br>
-            달력에서 날짜를 선택해 소중한 하루를 한 줄로 남겨보세요 💌
-          </div>
-        `;
-        return;
-      }
-
-      if (items.length === 0) {
-        container.innerHTML = query
-          ? `
-            <div class="summary-empty">
-              검색어와 일치하는 한 줄 요약이 없어요.<br>
-              다른 키워드나 날짜로 검색해 보세요.
-            </div>
-          `
-          : `
-            <div class="summary-empty">
-              최근 일주일 이내에 작성된 한 줄 요약이 없어요.<br>
-              이전 기록(총 ${allItems.length}건)은 위 검색창에서 찾아볼 수 있어요 🔍
-            </div>
-          `;
-        return;
-      }
-
-      items.forEach(d => {
-        const btn = document.createElement('button');
-        btn.type = 'button';
-        btn.className = 'summary-item';
-
-        const dateSpan = document.createElement('span');
-        dateSpan.className = 'summary-item-date';
-        appendHighlightedText(dateSpan, getDayDisplayLabel(d), query);
-
-        const textSpan = document.createElement('span');
-        textSpan.className = 'summary-item-text';
-        appendHighlightedText(textSpan, d.oneLineSummary.trim(), query);
-
-        btn.appendChild(dateSpan);
-        btn.appendChild(textSpan);
-        btn.onclick = () => switchTab(d.id);
-        container.appendChild(btn);
-      });
-    }
-
-    function renderDashboard() {
-      // 실제 기록이 있는 날짜만 집계
-      const validDays = state.days.filter(hasDayContent);
-      let tkDone = 0;
-      validDays.forEach(d => {
-        if (d.talkDone) tkDone++;
-      });
-
-      document.getElementById('kpiDays').textContent = validDays.length + '일';
-      document.getElementById('kpiTalk').textContent = tkDone + '회';
-
-      const isCalendar = homeSubTab === 'calendar';
-      document.getElementById('homeTabCalendar').classList.toggle('active', isCalendar);
-      document.getElementById('homeTabSummary').classList.toggle('active', !isCalendar);
-      document.getElementById('calendarSection').classList.toggle('hidden', !isCalendar);
-      document.getElementById('summarySection').classList.toggle('hidden', isCalendar);
-
-      if (isCalendar) {
-        renderCalendar();
-      } else {
-        renderSummaryList();
-      }
-    }
-
-    function bindDayField(day, elId, prop, isCheck = false) {
-      const el = document.getElementById(elId);
-      if (isCheck) {
-        el.checked = !!day[prop];
-        el.onchange = () => {
-          day[prop] = el.checked;
-          queueFieldUpdate(day.id, prop, day[prop]);
-          renderDay(day);
-        };
-      } else {
-        if (document.activeElement !== el) el.value = day[prop] || '';
-        el.oninput = () => {
-          day[prop] = el.value;
-          queueFieldUpdate(day.id, prop, day[prop]);
-        };
-      }
-    }
-
-    /**
-     * 이냐시오/알비나의 10분 글쓰기 카드(비공개 보호 및 작성 완료 버튼)를 렌더링합니다.
-     * 두 명 모두 작성 완료해야 글 내용이 자동 공개됩니다.
-     */
-    function renderWriterSection(day, person) {
-      const isIgnacio = person === 'ignacio';
-      const name = isIgnacio ? '이냐시오' : '알비나';
-      const partner = isIgnacio ? '알비나' : '이냐시오';
-      const doneKey = isIgnacio ? 'ignacioDone' : 'albinaDone';
-      const statusEl = document.getElementById(isIgnacio ? 'ignacioStatus' : 'albinaStatus');
-      const btnEl = document.getElementById(isIgnacio ? 'ignacioDoneBtn' : 'albinaDoneBtn');
-      const blindEl = document.getElementById(isIgnacio ? 'ignacioBlind' : 'albinaBlind');
-      const textareaEl = document.getElementById(isIgnacio ? 'ignacioText' : 'albinaText');
-
-      const isDone = !!day[doneKey];
-      const bothDone = !!(day.ignacioDone && day.albinaDone);
-
-      statusEl.textContent = isDone ? '완료' : '대기';
-      statusEl.className = 'status-pill' + (isDone ? ' done' : '');
-
-      // 작성 완료 버튼 상태 및 동작
-      btnEl.textContent = isDone ? '작성 완료됨 (취소)' : '작성 완료';
-      btnEl.className = 'complete-btn' + (isDone ? ' is-done' : '');
-      btnEl.onclick = () => {
-        if (day[doneKey]) {
-          day[doneKey] = false;
-          unlockedEditors.delete(person);
-          queueFieldUpdate(day.id, doneKey, false);
-          renderDay(day);
-          showToast(`${name}의 작성 완료가 취소되었습니다.`);
-        } else {
-          day[doneKey] = true;
-          unlockedEditors.delete(person);
-          queueFieldUpdate(day.id, doneKey, true);
-          if (gasUrl) {
-            clearTimeout(saveTimer);
-            flushToSheet();
-          }
-          switchTab('dashboard');
-          showToast(
-            day.ignacioDone && day.albinaDone
-              ? '두 분 모두 작성 완료! 홈 화면으로 이동했습니다.'
-              : `${name}의 10분 글쓰기가 완료되어 홈 화면으로 이동했습니다.`
-          );
-        }
-      };
-
-      // 두 명 모두 완료되었으면 글 내용 바로 공개
-      if (bothDone) {
-        blindEl.classList.add('hidden');
-        textareaEl.classList.remove('hidden');
-        return;
-      }
-
-      // 본인만 완료하고 상대방은 아직 미완료인 경우 비공개 보호
-      if (isDone) {
-        textareaEl.classList.add('hidden');
-        blindEl.classList.remove('hidden');
-        blindEl.innerHTML = `
-          <strong>🔒 ${name}의 글쓰기가 완료되었습니다</strong>
-          ${partner}도 작성을 완료하면 서로의 글 내용이 함께 공개됩니다.
-        `;
-        return;
-      }
-
-      // 작성 중(본인이 열기 버튼을 누른 상태)이면 입력창 표시
-      if (unlockedEditors.has(person)) {
-        blindEl.classList.add('hidden');
-        textareaEl.classList.remove('hidden');
-        return;
-      }
-
-      // 아직 열지 않은 상태면 블라인드 안내 + 열기 버튼 표시
-      textareaEl.classList.add('hidden');
-      blindEl.classList.remove('hidden');
-      blindEl.innerHTML = `
-        <strong>🔒 두 분 모두 작성 완료 시 내용이 공개됩니다</strong>
-        ${name} 본인이 글을 작성할 때만 아래 버튼을 눌러 열어주세요.<br>
-        <button type="button" class="blind-open-btn">${name} 글쓰기 열기</button>
-      `;
-      blindEl.querySelector('.blind-open-btn').onclick = () => {
-        unlockedEditors.add(person);
-        renderDay(day);
-        textareaEl.focus();
-      };
-    }
-
-    function renderDay(d) {
-      document.getElementById('dayTitleText').textContent = getDayDisplayLabel(d);
-
-      // 이미 저장된 기록인 경우에만 삭제 버튼 표시
-      const isSaved = state.days.some(x => x.id === d.id);
-      document.getElementById('deleteDayBtn').classList.toggle('hidden', !isSaved);
-
-      const bothDone = !!(d.ignacioDone && d.albinaDone);
-      document.getElementById('promptBanner').textContent = bothDone
-        ? '💌 두 분 모두 작성 완료! 이제 서로의 글을 읽고 10분 대화를 나눠보세요.'
-        : '💌 오늘 내가 하고 싶은 말은.. (두 분 모두 작성 완료 시 서로의 글이 공개됩니다)';
-
-      const talkStatusEl = document.getElementById('talkStatus');
-      talkStatusEl.textContent = d.talkDone ? '완료' : '대기';
-      talkStatusEl.className = 'status-pill' + (d.talkDone ? ' done' : '');
-
-      // 10분 대화 완료 버튼 (완료 시 구글 시트 저장 후 홈 달력으로 이동)
-      const talkDoneBtn = document.getElementById('talkDoneBtn');
-      talkDoneBtn.textContent = d.talkDone ? '대화 완료됨 (취소)' : '대화 완료';
-      talkDoneBtn.className = 'complete-btn' + (d.talkDone ? ' is-done' : '');
-      talkDoneBtn.onclick = () => {
-        if (d.talkDone) {
-          d.talkDone = false;
-          queueFieldUpdate(d.id, 'talkDone', false);
-          renderDay(d);
-          showToast('10분 대화 완료가 취소되었습니다.');
-        } else {
-          d.talkDone = true;
-          queueFieldUpdate(d.id, 'talkDone', true);
-          if (gasUrl) {
-            clearTimeout(saveTimer);
-            flushToSheet();
-          }
-          switchTab('dashboard');
-          showToast('10분 대화가 완료되어 홈 화면으로 이동했습니다.');
-        }
-      };
-
-      renderWriterSection(d, 'ignacio');
-      renderWriterSection(d, 'albina');
-
-      bindDayField(d, 'ignacioText', 'ignacioText');
-      bindDayField(d, 'albinaText', 'albinaText');
-      bindDayField(d, 'talkNotes', 'talkNotes');
-      bindDayField(d, 'oneLineSummary', 'oneLineSummary');
-    }
-
+    // =========================================================
+    // 전체 렌더링 진입점
+    // =========================================================
     function render() {
       if (currentTab === 'dashboard') {
         document.getElementById('dashboardView').classList.remove('hidden');
@@ -2087,14 +1988,17 @@ function doPost(e) {
         renderDashboard();
       } else {
         const day = getActiveDay();
-        if (!day) { currentTab = 'dashboard'; return render(); }
+        if (!day) {
+          currentTab = 'dashboard';
+          return render();
+        }
         document.getElementById('dashboardView').classList.add('hidden');
         document.getElementById('dayView').classList.remove('hidden');
         renderDay(day);
       }
     }
 
-    // 페이지 접속 시 구글 시트 동기화 초기화 및 렌더링 실행
+    // 앱 시작 시 구글 시트 실시간 동기화 및 초기 화면 렌더링
     startSheetSync();
   </script>
 </body>
